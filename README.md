@@ -3,15 +3,11 @@
 > **Simulate &gt; Compare &gt; Decide.**  
 > *Not just what to do, but what could happen if you choose differently.*
 
-[![Elite Coders CodeSprint 2026](https://img.shields.io/badge/CodeSprint-2026_Finalist-blueviolet?style=for-the-badge)](https://github.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg?style=for-the-badge)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-blue.svg?style=for-the-badge)](https://python.org)
 [![FastAPI](https://img.shields.io/badge/Backend-FastAPI-009688.svg?style=for-the-badge)](https://fastapi.tiangolo.com)
 [![React 19](https://img.shields.io/badge/Frontend-React_19_+_Vite-61DAFB.svg?style=for-the-badge)](https://reactjs.org)
 [![OR-Tools](https://img.shields.io/badge/Optimization-Google_OR--Tools-FF6F00.svg?style=for-the-badge)](https://developers.google.com/optimization)
-
-**Team FutureLabs** | Elite Coders CodeSprint 2026  
-*Idea &rarr; MVP &rarr; Open Source &rarr; Pitch*
 
 ---
 
