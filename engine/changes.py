@@ -8,19 +8,16 @@ Provides:
 - apply_phased_delay: Branch 3 - Multi-milestone split (e.g. 50/50) avoiding debt/interest.
 - apply_discretionary_trim: Branch 4 - Optimized cuts across flexible categories to protect reserve.
 - apply_financial_change: Unified financial change dispatcher.
-- Retains backward-compatible timetable change appliers (shift_time_window, room_change, faculty_load_cap).
 """
 
 from __future__ import annotations
 
 import copy
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional
 
 from engine.model import (
     FinancialProblemInstance,
-    ProblemInstance,
     PurchaseGoal,
-    Room,
 )
 
 # ==============================================================================
@@ -70,9 +67,8 @@ def apply_emi_split(
     else:
         new_goal.downpayment = float(p.get("downpayment", 0.0))
 
-    new_goal.interest_rate_annual = float(
-        p.get("interest_rate_annual", p.get("interest_rate", new_goal.interest_rate_annual or 0.10))
-    )
+    rate = p.get("interest_rate_annual", p.get("interest_rate", new_goal.interest_rate_annual))
+    new_goal.interest_rate_annual = 0.10 if rate is None else float(rate)
     new_goal.target_month = int(p.get("target_month", new_goal.target_month))
     return new_goal
 
@@ -134,6 +130,38 @@ def apply_discretionary_trim(
     return new_goal
 
 
+BRANCH_TYPES = ("upfront", "emi", "phased", "trim", "absorb", "delay", "phase_in")
+
+# Forks evaluated for each kind of decision (baseline is always added first)
+FORKS_BY_KIND = {
+    "one_time": ("upfront", "emi", "phased", "trim"),
+    "recurring_expense": ("absorb", "delay", "phase_in", "trim"),
+    "income_change": ("absorb", "trim"),
+}
+
+_BRANCH_ALIASES = {
+    # Order matters: more specific aliases first ("phased_delay" is phased, not delay)
+    "phase_in": ("phase_in", "ramp"),
+    "phased": ("phased", "phase", "milestone", "two_stage"),
+    "absorb": ("absorb", "commit_now", "start_now", "do_nothing"),
+    "delay": ("delay_start", "delay"),
+    "upfront": ("upfront", "buy_now", "immediate"),
+    "emi": ("emi", "lease", "loan", "installment", "instalment"),
+    "trim": ("trim", "cut", "discretionary", "savings"),
+}
+
+
+def normalize_branch_type(change_type: str) -> str:
+    """Maps a change type or alias (e.g. "phased_delay", "discretionary_trim") to a canonical fork type."""
+    ct = str(change_type or "").lower()
+    for canonical, aliases in _BRANCH_ALIASES.items():
+        if any(a in ct for a in aliases):
+            return canonical
+    raise ValueError(
+        f"Unsupported change type '{change_type}'. Supported fork types: {', '.join(BRANCH_TYPES)}"
+    )
+
+
 def apply_financial_change(
     instance: FinancialProblemInstance,
     change: Dict[str, Any],
@@ -148,175 +176,73 @@ def apply_financial_change(
 
     base_goal = goal or PurchaseGoal.from_dict(params)
 
-    if any(k in change_type for k in ["upfront", "buy_now", "immediate"]):
-        return apply_upfront(instance, base_goal, params)
-    elif any(k in change_type for k in ["emi", "lease", "loan", "split_installment"]):
-        return apply_emi_split(instance, base_goal, params)
-    elif any(k in change_type for k in ["phase", "delay", "milestone", "two_stage"]):
-        return apply_phased_delay(instance, base_goal, params)
-    elif any(k in change_type for k in ["trim", "cut", "discretionary", "savings"]):
-        return apply_discretionary_trim(instance, base_goal, params)
-    else:
-        # Default to upfront
-        return apply_upfront(instance, base_goal, params)
+    appliers = {
+        "upfront": apply_upfront,
+        "emi": apply_emi_split,
+        "phased": apply_phased_delay,
+        "trim": apply_discretionary_trim,
+    }
+    return appliers[normalize_branch_type(change_type)](instance, base_goal, params)
 
 
 # ==============================================================================
-# TIMETABLE BACKWARD COMPATIBLE APPILERS
+# DECISION ADJUSTMENTS (recurring costs and income changes)
 # ==============================================================================
 
-class ChangeApplierRegistry:
-    def __init__(self):
-        self._handlers = {}
-
-    def register(self, change_type: str):
-        def decorator(fn):
-            self._handlers[change_type] = fn
-            return fn
-        return decorator
-
-    def apply(
-        self,
-        dataset: Any,
-        change: Dict[str, Any],
-    ) -> Any:
-        change_type = change.get("type", "shift_time_window")
-        params = change.get("params", {})
-
-        # If financial problem instance, route to financial applier
-        if isinstance(dataset, FinancialProblemInstance) or (
-            isinstance(dataset, dict) and "outflows" in dataset and "inflows" in dataset
-        ):
-            inst = (
-                dataset
-                if isinstance(dataset, FinancialProblemInstance)
-                else FinancialProblemInstance.from_dict(dataset)
-            )
-            return apply_financial_change(inst, change)
-
-        handler = self._handlers.get(change_type)
-        if not handler:
-            raise ValueError(f"Unsupported change type in catalog: {change_type}")
-
-        return handler(dataset, params)
+def _months_affected(goal: PurchaseGoal, T: int = 12) -> range:
+    start = max(0, min(T - 1, int(goal.start_month or 0)))
+    return range(start, min(T, start + max(1, int(goal.duration_months or T))))
 
 
-registry = ChangeApplierRegistry()
+def recurring_schedule(goal: PurchaseGoal, start_month: Optional[int] = None,
+                       phase_in: bool = False, T: int = 12) -> List[float]:
+    """Monthly cost of a recurring commitment over the horizon (optionally ramped in at 50% for 3 months)."""
+    g = copy.copy(goal)
+    if start_month is not None:
+        g.start_month = start_month
+    sched = [0.0] * T
+    for i, t in enumerate(_months_affected(g, T)):
+        factor = 0.5 if phase_in and i < 3 else 1.0
+        sched[t] = round(float(goal.monthly_amount) * factor, 2)
+    return sched
 
 
-@registry.register("shift_time_window")
-def apply_shift_time_window(
-    dataset: ProblemInstance,
-    params: Dict[str, Any],
-) -> Dict[str, Any]:
-    from_window = params.get("from", "afternoon")
-    to_window = params.get("to", "morning")
-    selection = params.get("selection", "all")
-    explicit_ids = set(params.get("ids", []))
-    n = params.get("n", 10)
+def adjust_instance(
+    instance: FinancialProblemInstance,
+    goal: PurchaseGoal,
+    recurring: Optional[List[float]] = None,
+) -> FinancialProblemInstance:
+    """
+    Returns a copy of the baseline with the decision applied:
+    - recurring_expense: adds the commitment as a new fixed category ("New: <label>").
+    - income_change: scales (or shifts) inflows in the affected months.
+    The original instance is never modified.
+    """
+    inst = copy.deepcopy(instance)
+    T = len(inst.months)
+    kind = goal.decision_kind
 
-    target_slots = list(range(0, 4)) if to_window == "morning" else list(range(4, 8))
-    source_slots = list(range(4, 8)) if from_window == "afternoon" else list(range(0, 4))
+    if kind == "recurring_expense":
+        sched = recurring if recurring is not None else recurring_schedule(goal, T=T)
+        label = f"New: {goal.item_name}"[:48]
+        inst.categories = list(inst.categories) + [label]
+        inst.category_types = {**inst.category_types, label: "fixed"}
+        inst.category_means = {**inst.category_means, label: round(sum(sched) / T, 2)}
+        inst.category_stds = {**inst.category_stds, label: 0.0}
+        inst.outflows = [list(row) + [sched[t]] for t, row in enumerate(inst.outflows)]
+    elif kind == "income_change":
+        months = set(_months_affected(goal, T))
+        inst.inflows = [
+            max(0.0, round(x * (1 + goal.income_change_pct / 100.0) + goal.income_change_monthly, 2))
+            if t in months else x
+            for t, x in enumerate(inst.inflows)
+        ]
 
-    baseline_assignments_by_event = {a.event_id: a for a in dataset.baseline_assignments}
-    events_in_source = []
-
-    for ev in dataset.events:
-        a = baseline_assignments_by_event.get(ev.event_id)
-        if a and a.slot in source_slots:
-            events_in_source.append(ev)
-
-    target_events: Set[str] = set()
-    if selection == "all":
-        target_events = {ev.event_id for ev in events_in_source}
-    elif selection == "electives":
-        target_events = {ev.event_id for ev in events_in_source if ev.is_elective}
-        if len(target_events) < 4:
-            target_events.update(ev.event_id for ev in dataset.events if ev.is_elective)
-    elif selection == "labs":
-        target_events = {ev.event_id for ev in events_in_source if ev.is_lab}
-    elif selection == "lowest_enrollment_n":
-        sorted_events = sorted(events_in_source, key=lambda e: e.expected_enrollment)
-        target_events = {ev.event_id for ev in sorted_events[:n]}
-    elif selection == "explicit_ids":
-        target_events = explicit_ids
-    else:
-        target_events = {ev.event_id for ev in events_in_source}
-
-    allowed_slots_per_event: Dict[str, List[int]] = {}
-    for ev in dataset.events:
-        if ev.event_id in target_events:
-            allowed_slots_per_event[ev.event_id] = target_slots
-        else:
-            allowed_slots_per_event[ev.event_id] = list(range(8))
-
-    return {
-        "dataset": dataset,
-        "change_type": "shift_time_window",
-        "target_events": target_events,
-        "allowed_slots_per_event": allowed_slots_per_event,
-        "rooms": dataset.rooms,
-        "faculty": dataset.faculty,
-        "events": dataset.events,
-    }
-
-
-@registry.register("room_change")
-def apply_room_change(
-    dataset: ProblemInstance,
-    params: Dict[str, Any],
-) -> Dict[str, Any]:
-    action = params.get("action", "remove")
-    room_ids_to_act = set(params.get("room_ids", []))
-    modified_rooms = [r for r in dataset.rooms]
-
-    if action == "remove":
-        modified_rooms = [r for r in modified_rooms if r.room_id not in room_ids_to_act]
-    elif action == "add":
-        new_capacity = params.get("capacity", 50)
-        new_type = params.get("type", "lecture")
-        rids = list(room_ids_to_act) if room_ids_to_act else [params.get("room_id", "LAB204")]
-        for rid in rids:
-            if not any(r.room_id == rid for r in modified_rooms):
-                modified_rooms.append(
-                    Room(room_id=rid, name=f"Added Room {rid}", capacity=new_capacity, type=new_type)
-                )
-
-    allowed_slots_per_event = {ev.event_id: list(range(8)) for ev in dataset.events}
-    return {
-        "dataset": dataset,
-        "change_type": "room_change",
-        "rooms": modified_rooms,
-        "faculty": dataset.faculty,
-        "events": dataset.events,
-        "allowed_slots_per_event": allowed_slots_per_event,
-        "target_events": set(),
-    }
-
-
-@registry.register("faculty_load_cap")
-def apply_faculty_load_cap(
-    dataset: ProblemInstance,
-    params: Dict[str, Any],
-) -> Dict[str, Any]:
-    max_hours = params.get("max_hours_per_week", 15)
-    modified_faculty = [
-        copy.deepcopy(f) for f in dataset.faculty
-    ]
-    for f in modified_faculty:
-        f.max_hours = max_hours
-
-    allowed_slots_per_event = {ev.event_id: list(range(8)) for ev in dataset.events}
-    return {
-        "dataset": dataset,
-        "change_type": "faculty_load_cap",
-        "rooms": dataset.rooms,
-        "faculty": modified_faculty,
-        "events": dataset.events,
-        "allowed_slots_per_event": allowed_slots_per_event,
-        "target_events": set(),
-    }
-
-
-def apply_change(dataset: Any, change: Dict[str, Any]) -> Any:
-    return registry.apply(dataset, change)
+    inst.total_outflows = [round(sum(row), 2) for row in inst.outflows]
+    inst.net_cash_flows = [round(inst.inflows[t] - inst.total_outflows[t], 2) for t in range(T)]
+    bal, balances = inst.starting_balance, []
+    for net in inst.net_cash_flows:
+        bal += net
+        balances.append(round(bal, 2))
+    inst.cash_balances = balances
+    return inst

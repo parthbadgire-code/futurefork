@@ -13,22 +13,18 @@ Executes a vectorized (300, 12) simulation matrix over 12-month CP-SAT schedules
 4. Generates rich risk distributions: Cash-Out Risk (%), p10 Worst-Case Lowest Balance,
    Lowest Balance Month, Runway (Months), Survival Score (%), and confidence fan charts.
 5. Benchmark Target: < 50ms per branch.
-6. Retains backward compatibility for timetable scheduling simulations.
 """
 
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Union
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 
-from engine.metrics import evaluate
 from engine.model import (
-    Assignment,
     FinancialProblemInstance,
     MonthlyCashSchedule,
-    ProblemInstance,
     ScenarioEvaluationResult,
 )
 
@@ -42,6 +38,7 @@ def run_financial_monte_carlo(
     n_runs: int = 300,
     seed: int = 42,
     inject_shocks: bool = True,
+    stress: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     """
     Executes a vectorized (n_runs, 12) Monte Carlo risk simulation on a 12-month financial schedule.
@@ -49,6 +46,16 @@ def run_financial_monte_carlo(
     - Shock 1: Inflow Delay Shock (revenue shifted t -> t+1)
     - Shock 2: Emergency Outflow Shock (unexpected capital/medical/repair expenses)
     - Shock 3: Category Inflation Drift (Gaussian perturbation on flexible buckets using historical sigma)
+
+    Optional user stress (the Crisis Playground), applied to every run on top of the shocks above:
+    - inflow_delay_days:   every month's inflow arrives this many days late (30 days = one month)
+    - surprise_outflow:    a one-off unexpected bill in the first month
+    - spend_increase_pct:  all regular spending is this much higher
+    - income_change_pct:   every month's inflow changes by this % (e.g. -15 for a 15% income drop)
+    - emergency_floor:     score against this floor instead of the plan's
+
+    The plan itself is not re-optimised: stress shows how the solved plan holds up.
+    The same seed gives the same random draws, so zero stress reproduces the stored result.
 
     Performance: Vectorized NumPy execution completes in < 15ms for 300 runs.
     """
@@ -96,6 +103,27 @@ def run_financial_monte_carlo(
     floor = _get_val(monthly_schedules[0], "emergency_floor", 0.0)
     b0 = float(instance.starting_balance)
 
+    stress = dict(stress or {})
+    delay_days = max(0.0, float(stress.get("inflow_delay_days") or 0.0))
+    surprise = max(0.0, float(stress.get("surprise_outflow") or 0.0))
+    spend_factor = 1.0 + max(-90.0, float(stress.get("spend_increase_pct") or 0.0)) / 100.0
+    income_factor = 1.0 + max(-100.0, float(stress.get("income_change_pct") or 0.0)) / 100.0
+    if income_factor != 1.0:
+        planned_inflows = planned_inflows * income_factor
+    if stress.get("emergency_floor") is not None:
+        floor = max(0.0, float(stress["emergency_floor"]))
+    if delay_days > 0:
+        # Shift each month's inflow later by delay_days (k whole months plus a fraction r).
+        # Money pushed past the last month doesn't arrive within the horizon.
+        k, r = int(delay_days // 30), (delay_days % 30) / 30.0
+        shifted = np.zeros(T, dtype=np.float64)
+        for t in range(T):
+            if t + k < T:
+                shifted[t + k] += planned_inflows[t] * (1.0 - r)
+            if t + k + 1 < T:
+                shifted[t + k + 1] += planned_inflows[t] * r
+        planned_inflows = shifted
+
     # Build (12, 8) planned category outflow matrix incorporating category trims
     num_cats = len(instance.categories)
     O_planned = np.zeros((T, num_cats), dtype=np.float64)
@@ -134,7 +162,7 @@ def run_financial_monte_carlo(
                 spend_multipliers[:, :, c] = rng.normal(1.0, 0.01, size=(n_runs, T))
 
     # Broadcast category matrix across runs: (n_runs, 12, 8)
-    sim_category_outflows = O_planned[np.newaxis, :, :] * spend_multipliers
+    sim_category_outflows = O_planned[np.newaxis, :, :] * spend_multipliers * spend_factor
     # Sum across the 8 categories to get base monthly operating outflows: (n_runs, 12)
     sim_operating_outflows = np.sum(sim_category_outflows, axis=2)
 
@@ -155,6 +183,8 @@ def run_financial_monte_carlo(
 
     # Total simulated monthly outflows = operating + purchase outlay + emergency shocks
     sim_total_outflows = sim_operating_outflows + purchase_outflows[np.newaxis, :] + emergency_shocks
+    if surprise > 0:
+        sim_total_outflows[:, 0] += surprise
 
     # --- SHOCK 1: Inflow Delay Shock ---
     # Salary, student tuition grant, or client invoice delayed by 1 month (t -> t+1)
@@ -272,108 +302,17 @@ def run_financial_monte_carlo(
             "category_drift_active": inject_shocks,
         },
         "monthly_trajectories": monthly_trajectories,
+        "emergency_floor": floor,
+        "stress": {
+            "inflow_delay_days": delay_days,
+            "surprise_outflow": surprise,
+            "spend_increase_pct": round((spend_factor - 1.0) * 100.0, 2),
+            "income_change_pct": round((income_factor - 1.0) * 100.0, 2),
+            "emergency_floor": floor,
+        },
         "per_metric": {
             "cash_out_risk": {"mean": cash_out_risk_pct, "p10": cash_out_risk_pct, "p90": cash_out_risk_pct},
             "lowest_balance": {"mean": round(mean_lowest, 1), "p10": round(p10_lowest, 1), "p90": round(p90_lowest, 1)},
             "survival_score": {"mean": survival_score, "p10": survival_score, "p90": survival_score},
         },
-    }
-
-
-# ==============================================================================
-# TIMETABLE MONTE CARLO SIMULATOR (BACKWARD COMPATIBILITY)
-# ==============================================================================
-
-def run_simulation(
-    timetable: Union[List[Union[Assignment, Dict[str, Any]]], ScenarioEvaluationResult],
-    dataset: Union[ProblemInstance, FinancialProblemInstance, Dict[str, Any]],
-    n_runs: int = 300,
-    seed: int = 42,
-) -> Dict[str, Any]:
-    """
-    Unified simulation entry point:
-    - If dataset is FinancialProblemInstance, delegates to run_financial_monte_carlo.
-    - Otherwise runs academic timetable perturbation Monte Carlo.
-    """
-    if isinstance(dataset, FinancialProblemInstance):
-        return run_financial_monte_carlo(timetable, dataset, n_runs=n_runs, seed=seed)
-
-    rng = np.random.default_rng(seed)
-
-    # Normalize assignments to list of dicts
-    assignments = []
-    if isinstance(timetable, ScenarioEvaluationResult):
-        return {}
-    for a in timetable:
-        if isinstance(a, Assignment):
-            assignments.append(a.to_dict())
-        elif isinstance(a, dict):
-            assignments.append(a)
-
-    n_events = len(assignments)
-    if n_events == 0:
-        empty_dist = {"mean": 0.0, "std": 0.0, "p10": 0.0, "p90": 0.0}
-        return {
-            "n_runs": n_runs,
-            "per_metric": {
-                "student_clashes": empty_dist,
-                "faculty_clashes": empty_dist,
-                "room_utilization": empty_dist,
-                "avg_student_gaps": empty_dist,
-            },
-            "prob_zero_clashes": 1.0,
-        }
-
-    # Deterministic baseline metric values
-    base_metrics = evaluate(assignments, dataset)
-    base_student_clashes = base_metrics["student_clashes"]
-    base_fac_clashes = base_metrics["faculty_clashes"]
-    base_util = base_metrics["room_utilization"]
-    base_gaps = base_metrics["avg_student_gaps"]
-
-    # --- Perturbation 1: Class Overruns ---
-    overrun_probs = rng.random((n_runs, n_events)) < 0.10
-    overrun_slots = np.array([a["slot"] for a in assignments])
-    valid_overrun_mask = (overrun_slots < 7)
-    active_overruns = overrun_probs & valid_overrun_mask[np.newaxis, :]
-    overrun_counts = np.sum(active_overruns, axis=1)
-
-    simulated_fac_clashes = base_fac_clashes + rng.binomial(overrun_counts, 0.25)
-    simulated_stu_clashes = base_student_clashes + rng.binomial(overrun_counts, 0.35)
-
-    # --- Perturbation 2: Room Outages ---
-    room_outage_probs = rng.random((n_runs, n_events)) < 0.02
-    room_outage_counts = np.sum(room_outage_probs, axis=1)
-    simulated_stu_clashes += rng.binomial(room_outage_counts, 0.40)
-
-    # --- Perturbation 3: Elective Enrollment Resampling ---
-    enrollment_perturbation = rng.normal(0.0, 0.5, size=n_runs)
-    simulated_stu_clashes = np.maximum(0, np.round(simulated_stu_clashes + enrollment_perturbation)).astype(int)
-
-    util_drift = rng.normal(0.0, 1.2, size=n_runs)
-    simulated_util = np.clip(base_util + util_drift, 10.0, 100.0)
-
-    gap_drift = rng.normal(0.0, 0.08, size=n_runs)
-    simulated_gaps = np.maximum(0.1, base_gaps + gap_drift)
-
-    zero_clashes_mask = (simulated_stu_clashes == 0) & (simulated_fac_clashes == 0)
-    prob_zero_clashes = round(float(np.mean(zero_clashes_mask)), 2)
-
-    def calc_dist(arr: np.ndarray) -> Dict[str, float]:
-        return {
-            "mean": round(float(np.mean(arr)), 1),
-            "std": round(float(np.std(arr)), 1),
-            "p10": round(float(np.percentile(arr, 10)), 1),
-            "p90": round(float(np.percentile(arr, 90)), 1),
-        }
-
-    return {
-        "n_runs": n_runs,
-        "per_metric": {
-            "student_clashes": calc_dist(simulated_stu_clashes),
-            "faculty_clashes": calc_dist(simulated_fac_clashes),
-            "room_utilization": calc_dist(simulated_util),
-            "avg_student_gaps": calc_dist(simulated_gaps),
-        },
-        "prob_zero_clashes": prob_zero_clashes,
     }

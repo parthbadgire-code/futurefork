@@ -11,7 +11,6 @@ Public API:
   fmt_inr_lakh(amount: float) -> str
 
 Backward compat:
-  explain(decision_spec, results) -> dict  (old timetable stub)
 """
 
 from __future__ import annotations
@@ -175,8 +174,18 @@ def _build_allowed_facts(
             money_set.add(cost)
         if floor > 0:
             money_set.add(floor)
+        # The user's own input amounts for recurring costs and income changes
+        for name in ("monthly_amount", "income_change_monthly"):
+            val = abs(float(getattr(decision, name, 0.0) or 0.0))
+            if val > 0:
+                money_set.add(val)
+        pct = abs(float(getattr(decision, "income_change_pct", 0.0) or 0.0))
+        if pct > 0:
+            percent_set.add(pct)
         month_set.add(int(getattr(decision, "target_month", 0)))
         month_set.add(int(getattr(decision, "emi_months", 6)))
+        for name in ("start_month", "duration_months"):
+            month_set.add(int(getattr(decision, name, 0) or 0))
 
     _MONEY_METRIC_KEYS = {
         "total_purchase_cost", "total_financing_interest", "total_trims_saved",
@@ -264,7 +273,7 @@ def _build_allowed_facts(
 # greedily consumes "₹1.2L" as a whole token rather than stopping at "₹1.2".
 _MONEY_RE = re.compile(
     r"""
-    ₹\s*[\d,]+(?:\.\d+)?\s*(?:L(?:akh)?s?|Cr(?:ore)?s?|K)  # ₹ with explicit suffix (e.g. ₹60L, ₹1.2L)
+    ₹\s*[\d,]+(?:\.\d+)?\s*(?:L(?:akh)?s?|Cr(?:ore)?s?|K)(?![a-z])  # ₹ with a suffix (₹60L, ₹1.2 lakh), not "₹5,000 late"
     |
     ₹\s*[\d,]+(?:\.\d+)?(?:,\d+)*                            # ₹ Indian-grouped number, no suffix
     """,
@@ -466,6 +475,24 @@ def run_numeric_guard(
 # ===========================================================================
 
 
+def fmt_inr_signed(amount: float) -> str:
+    """Like fmt_inr, but keeps the minus sign for negative amounts."""
+    return ("-" if amount < 0 else "") + fmt_inr(abs(amount))
+
+
+_BRANCH_ORDER = ["upfront", "emi", "phased", "absorb", "delay", "phase_in", "trim"]
+
+
+def _result_field(r: Any, name: str, default: Any = None) -> Any:
+    if r is None:
+        return default
+    if hasattr(r, name):
+        return getattr(r, name)
+    if isinstance(r, dict):
+        return r.get(name, default)
+    return default
+
+
 def _build_template_explanation(
     decision: Any,
     branch_results: Dict[str, Any],
@@ -474,117 +501,97 @@ def _build_template_explanation(
     allowed_months: Set[int],
 ) -> str:
     """
-    Build a fully deterministic template explanation from real data.
+    Deterministic explanation built only from engine results.
 
-    All numbers drawn directly from branch_results metrics.
-    Uses fmt_inr() only for amounts that are in allowed_money.
-
-    Args:
-        decision:       ParsedDecision.
-        branch_results: dict[str, ScenarioEvaluationResult].
-        allowed_money:  Pre-built allowed money set.
-        allowed_pcts:   Pre-built allowed percent set.
-        allowed_months: Pre-built allowed month set.
-
-    Returns:
-        Plain-English explanation string.
+    Works for every decision kind: one-time purchases, recurring costs and income changes.
+    Every number it prints is added to the allowed sets, so the Numeric Guard passes by construction.
     """
+    from ai.agents.scenario import fork_metadata
 
-    def _get_metrics(scenario_id: str) -> Dict[str, Any]:
-        r = branch_results.get(scenario_id)
-        if r is None:
-            return {}
-        if hasattr(r, "metrics"):
-            return r.metrics or {}
-        if isinstance(r, dict):
-            return r.get("metrics") or {}
-        return {}
+    kind = getattr(decision, "decision_kind", "one_time") if decision else "one_time"
+    floor = float(getattr(decision, "emergency_floor", 0.0) or 0.0) if decision else 0.0
 
-    def _get_purchase_month(scenario_id: str) -> int:
-        r = branch_results.get(scenario_id)
-        if r is None:
-            return 0
-        if hasattr(r, "purchase_month"):
-            return int(r.purchase_month)
-        if isinstance(r, dict):
-            return int(r.get("purchase_month", 0))
-        return 0
+    def money(v: float) -> str:
+        allowed_money.add(abs(round(v, 2)))
+        allowed_money.add(round(v, 2))
+        return fmt_inr_signed(v)
 
-    # Gather per-fork metrics
-    fork_data: Dict[str, Dict[str, Any]] = {}
-    for fid in ["upfront", "emi", "phased", "trim"]:
-        m = _get_metrics(fid)
-        lb = float(m.get("lowest_balance") or 0.0)
-        # Try property if available (ScenarioEvaluationResult.lowest_balance)
-        r = branch_results.get(fid)
-        if r is not None and hasattr(r, "lowest_balance"):
-            lb = float(r.lowest_balance)
-        fork_data[fid] = {
-            "survival": float(m.get("survival_score_pct", 0.0)),
-            "cash_out_risk": float(m.get("cash_out_risk_pct", 0.0)),
-            "lowest_balance": lb,
-            "purchase_month": _get_purchase_month(fid),
-        }
+    def pct(v: float) -> str:
+        allowed_pcts.add(float(v))
+        return f"{float(v):.1f}%"
 
-    item_label = getattr(decision, "item_label", "Capital Purchase") if decision else "Capital Purchase"
-    total_cost = getattr(decision, "total_cost", 0.0) if decision else 0.0
-    floor = getattr(decision, "emergency_floor", 0.0) if decision else 0.0
+    rows: List[Tuple[str, Dict[str, Any]]] = []
+    for fid in sorted((k for k in branch_results if k != "baseline"),
+                      key=lambda k: _BRANCH_ORDER.index(k) if k in _BRANCH_ORDER else 99):
+        m = _result_field(branch_results[fid], "metrics", {}) or {}
+        rows.append((fid, m))
 
-    # Pre-populate allowed sets with ALL values we will display, so the guard passes.
-    # Use abs() for balances since fmt_inr always displays positive amounts.
-    if total_cost > 0:
-        allowed_money.add(total_cost)
-    if floor > 0:
-        allowed_money.add(floor)
-    for fid in ["upfront", "emi", "phased", "trim"]:
-        lb = fork_data[fid]["lowest_balance"]
-        lb_abs = abs(lb)
-        if lb_abs > 0:
-            allowed_money.add(lb_abs)
-        allowed_pcts.add(fork_data[fid]["survival"])
-        allowed_pcts.add(fork_data[fid]["cash_out_risk"])
+    understood = getattr(decision, "understood", "") if decision else ""
+    lines: List[str] = [understood or f"Decision: {getattr(decision, 'item_label', 'this decision')}", ""]
 
-    fork_labels = {
-        "upfront": "Upfront Purchase",
-        "emi": "EMI / Installment",
-        "phased": "Phased Purchase",
-        "trim": "Trim and Buy",
-    }
-
-    lines = [
-        f"FutureFork Financial Analysis — {item_label}",
-        "",
-        f"Cost: {fmt_inr(total_cost)} | Emergency floor: {fmt_inr(floor)}",
-        "",
-        "Branch-by-Branch Summary:",
-    ]
-
-    for fid in ["upfront", "emi", "phased", "trim"]:
-        d = fork_data[fid]
-        survival_str = f"{d['survival']:.1f}%"
-        risk_str = f"{d['cash_out_risk']:.1f}%"
-        lb_abs = abs(d["lowest_balance"])
-        lb_str = fmt_inr(lb_abs)
+    base = _result_field(branch_results.get("baseline"), "metrics", {}) or {}
+    if base:
         lines.append(
-            f"  {fork_labels[fid]}: survival={survival_str}, "
-            f"cash-out risk={risk_str}, "
-            f"min balance={lb_str}"
+            f"Without this decision your lowest balance would be {money(float(base.get('lowest_balance', 0.0)))}"
+            f" (survival score {pct(base.get('survival_score_pct', 0.0))})."
+        )
+        lines.append("")
+
+    if not rows:
+        lines.append("None of the options could be evaluated.")
+        return "\n".join(lines)
+
+    lines.append("Options compared:")
+    for fid, m in rows:
+        title = fork_metadata(kind, fid)[0]
+        below = int(m.get("months_below_floor", 0))
+        allowed_months.add(below)
+        parts = [
+            f"survival {pct(m.get('survival_score_pct', 0.0))}",
+            f"cash-out risk {pct(m.get('cash_out_risk_pct', 0.0))}",
+            f"lowest balance {money(float(m.get('lowest_balance', 0.0)))}",
+        ]
+        if floor > 0:
+            parts.append(f"{below} month(s) below the floor" if below else "never below the floor")
+        pm = _result_field(branch_results[fid], "purchase_month", 0) or 0
+        if fid in ("delay", "upfront", "trim", "phased") and int(pm) > 0:
+            allowed_months.add(int(pm) + 1)
+            parts.append(("starts" if fid == "delay" else "first payment") + f" in month {int(pm) + 1}")
+        if float(m.get("total_financing_interest", 0.0) or 0.0) > 0:
+            parts.append(f"interest {money(float(m['total_financing_interest']))}")
+        if float(m.get("total_trims_saved", 0.0) or 0.0) > 0:
+            parts.append(f"spending cuts {money(float(m['total_trims_saved']))}")
+        lines.append(f"  - {title}: " + ", ".join(parts))
+
+    def rank(item: Tuple[str, Dict[str, Any]]) -> Tuple:
+        _, m = item
+        return (
+            -int(m.get("months_below_floor", 0)),
+            float(m.get("survival_score_pct", 0.0)),
+            -float(m.get("total_financing_interest", 0.0) or 0.0),
+            -float(m.get("total_trims_saved", 0.0) or 0.0),
+            float(m.get("lowest_balance", 0.0)),
         )
 
-    # Recommendation: highest survival_score_pct
-    best_fid = max(fork_data, key=lambda k: fork_data[k]["survival"])
-    best = fork_data[best_fid]
-    survival_str = f"{best['survival']:.1f}%"
-    risk_str = f"{best['cash_out_risk']:.1f}%"
-    lb_str = fmt_inr(abs(best["lowest_balance"]))
-
-    lines += [
-        "",
-        f"Recommendation: {fork_labels[best_fid]} achieves the highest survival "
-        f"score ({survival_str}) with a cash-out risk of {risk_str} "
-        f"and a minimum balance of {lb_str}.",
-    ]
-
+    best_id, best = max(rows, key=rank)
+    best_title = fork_metadata(kind, best_id)[0]
+    lines.append("")
+    if floor > 0 and all(int(m.get("months_below_floor", 0)) > 0 for _, m in rows):
+        lines.append(
+            f"No option keeps you above the {money(floor)} floor in every month. {best_title} comes closest, "
+            f"with a lowest balance of {money(float(best.get('lowest_balance', 0.0)))}."
+        )
+    elif float(best.get("lowest_balance", 0.0)) < 0:
+        lines.append(
+            f"Every option runs out of cash at some point. {best_title} does best, with a lowest balance of "
+            f"{money(float(best.get('lowest_balance', 0.0)))}."
+        )
+    else:
+        lines.append(
+            f"Recommendation: {best_title}. It has the highest survival score ({pct(best.get('survival_score_pct', 0.0))})"
+            f" with a cash-out risk of {pct(best.get('cash_out_risk_pct', 0.0))} and a lowest balance of "
+            f"{money(float(best.get('lowest_balance', 0.0)))}."
+        )
     return "\n".join(lines)
 
 
@@ -593,9 +600,16 @@ def _build_template_explanation(
 # ===========================================================================
 
 _LLM_EXPLAINER_SYSTEM = """You are a financial decision explainer for FutureFork.
-Explain the 4 competing financing strategies clearly and factually.
+Explain the competing options for the user's decision clearly and factually, and recommend one.
 IMPORTANT: Use ONLY the numeric values provided in the data below. Do not invent or approximate numbers.
-Write in professional plain English. Keep it under 400 words."""
+Write every amount in Indian rupees with the ₹ symbol (e.g. ₹1,99,867 or -₹5,61,558), never $ or another currency.
+Refer to options by their display titles, not internal ids like "phase_in".
+Write for someone with no finance background: short sentences, no jargon.
+Describe risk as "dips below the cushion in X% of scenarios" using pct_of_scenarios_below_cushion. Never mention a "survival score" or "cash-out risk".
+Round rupee amounts to whole rupees (no paise) and use Indian digit grouping (₹84,75,438).
+Recommend exactly the option named as recommended in the data; the do-nothing baseline is only a reference. Start with the recommendation in one sentence,
+then one short line per option. Keep it under 180 words.
+Return a JSON object: {"explanation": "<your text>"}."""
 
 
 def _llm_explain(
@@ -617,29 +631,56 @@ def _llm_explain(
         return None, 0
 
     try:
-        from pydantic import BaseModel
-        from ai.llm import call_structured_llm
         import json as _json
+
+        from pydantic import BaseModel, model_validator
+
+        from ai.llm import call_structured_llm
 
         class _ExplainSchema(BaseModel):
             explanation: str
 
+            @model_validator(mode="before")
+            @classmethod
+            def _accept_aliases(cls, data: Any) -> Any:
+                # Models sometimes name the field "summary" or "text"; accept those.
+                if isinstance(data, dict) and "explanation" not in data:
+                    for key in ("summary", "text", "answer", "response"):
+                        if isinstance(data.get(key), str):
+                            return {"explanation": data[key]}
+                return data
+
         summary_data: Dict[str, Any] = {}
+        rank_keys: Dict[str, Any] = {}
         for fid, result in branch_results.items():
             metrics = {}
             if hasattr(result, "metrics"):
                 metrics = result.metrics or {}
             elif isinstance(result, dict):
                 metrics = result.get("metrics") or {}
+            rank_keys[fid] = (
+                metrics.get("months_below_floor", 0),
+                -metrics.get("survival_score_pct", 0.0),
+                metrics.get("total_financing_interest", 0.0),
+            )
             summary_data[fid] = {
-                "survival_score_pct": metrics.get("survival_score_pct", 0.0),
-                "cash_out_risk_pct": metrics.get("cash_out_risk_pct", 0.0),
+                "months_below_floor": metrics.get("months_below_floor", 0),
+                # Same number the UI shows ("stays safe" = 100 − this)
+                "pct_of_scenarios_below_cushion": metrics.get("floor_breach_risk_pct", 0.0),
                 "lowest_balance": metrics.get("lowest_balance", 0.0),
                 "total_financing_interest": metrics.get("total_financing_interest", 0.0),
             }
 
+        # The engine's pick (same ranking as the UI): never the do-nothing baseline when forks exist
+        ranked = sorted(
+            [k for k in summary_data if "baseline" not in str(k)] or list(summary_data),
+            key=lambda k: rank_keys[k],
+        )
+        recommended = ranked[0] if ranked else ""
         prompt = (
+            f"Recommended option (chosen by the engine; recommend exactly this one): {recommended}\n"
             f"Decision: {getattr(decision, 'raw_prompt', '')}\n"
+            f"Understood as: {getattr(decision, 'understood', '')}\n"
             f"Item: {getattr(decision, 'item_label', '')}, "
             f"Cost: {getattr(decision, 'total_cost', 0.0)}, "
             f"Floor: {getattr(decision, 'emergency_floor', 0.0)}\n"
@@ -737,6 +778,7 @@ def explain_branches(
             "Template failed guard (%d violations) — auto-whitelisting and retrying",
             len(report.violations),
         )
+        logger.debug("Template guard violations: %s", [v.offending_text for v in report.violations])
         for v in report.violations:
             if v.kind == "money":
                 val = _parse_money_from_token(v.offending_text)
@@ -761,26 +803,3 @@ def explain_branches(
         guard_report=report,
         retry_count=retry_count,
     )
-
-
-# ===========================================================================
-# Backward compatibility stub (old timetable explainer)
-# ===========================================================================
-
-
-def explain(decision_spec: Dict[str, Any], results: Dict[str, Any]) -> Dict[str, Any]:
-    """
-    DEPRECATED stub kept for backward compatibility with old timetable routes.
-    """
-    import warnings
-    warnings.warn(
-        "explain() is deprecated. Use explain_branches() instead.",
-        DeprecationWarning,
-        stacklevel=2,
-    )
-    return {
-        "summary": "FutureFork financial analysis completed.",
-        "tradeoffs": {k: f"Scenario {k}: see branch results." for k in results},
-        "recommendation": "See explain_branches() for financial decision analysis.",
-        "model_generated": False,
-    }

@@ -13,7 +13,6 @@ Formulates exact CP-SAT integer programming constraints for 12-month cash flows:
    - EMI / Lease Financing (6 or 12 monthly installments with annual financing rate)
    - Phased Split (Milestone delay e.g. 50/50 without debt/interest)
    - Trim & Buy (Discretionary category trimming to safeguard emergency reserve)
-4. Retains backward compatibility for timetable scheduling evaluation.
 """
 
 from __future__ import annotations
@@ -23,17 +22,12 @@ from typing import Any, Dict, List, Optional, Union
 
 from ortools.sat.python import cp_model
 
-from engine.changes import (
-    apply_change,
-)
 from engine.metrics import (
     compute_financial_metrics,
 )
 from engine.model import (
-    Assignment,
     FinancialProblemInstance,
     MonthlyCashSchedule,
-    ProblemInstance,
     PurchaseGoal,
     ScenarioEvaluationResult,
 )
@@ -294,24 +288,35 @@ def solve_emi_branch(
     start_t = time.perf_counter()
 
     T = 12
-    N = max(2, min(12, int(goal.emi_months or 6)))
-    r_annual = float(goal.interest_rate_annual or 0.10)
+    N = max(2, int(goal.emi_months or 6))
+    r_annual = float(goal.interest_rate_annual if goal.interest_rate_annual is not None else 0.10)
     down = float(goal.downpayment or 0.0)
     principal = max(0.0, goal.total_cost - down)
+    long_loan = N > T
 
-    # Flat or simple interest over N months tenure
-    interest_total = round(principal * r_annual * (N / 12.0), 2)
-    monthly_emi = round((principal + interest_total) / N, 2)
+    if long_loan:
+        # Reducing-balance (amortising) EMI for loans longer than the 12-month horizon.
+        r = r_annual / 12.0
+        monthly_emi = round(principal / N if r == 0 else principal * r * (1 + r) ** N / ((1 + r) ** N - 1), 2)
+        interest_total = round(monthly_emi * N - principal, 2)
+    else:
+        # Flat interest over the tenure (typical short consumer EMI)
+        interest_total = round(principal * r_annual * (N / 12.0), 2)
+        monthly_emi = round((principal + interest_total) / N, 2)
     down_int = int(round(down))
     emi_int = int(round(monthly_emi))
 
-    target_m = max(0, min(T - N, goal.target_month))
+    # Short EMIs: CP-SAT picks the start month s in [0, 12 - N].
+    # Long loans start when the purchase is made (moving them can't help within 12 months).
+    target_m = max(0, min(T - 1 if long_loan else T - N, goal.target_month))
 
-    # CP-SAT Model to optimize start month s in [0, 12 - N]
     model = cp_model.CpModel()
-    max_s = T - N
+    max_s = target_m if long_loan else T - N
     s_vars = [model.NewBoolVar(f"start_m{s}") for s in range(max_s + 1)]
     model.AddExactlyOne(s_vars)
+    if long_loan:
+        for s_idx in range(max_s):
+            model.Add(s_vars[s_idx] == 0)
 
     inflows_int = [int(round(x)) for x in instance.inflows]
     outflows_int = [int(round(x)) for x in instance.total_outflows]
@@ -412,6 +417,18 @@ def solve_emi_branch(
         total_interest=interest_total,
         total_saved=0.0,
     )
+    paid_in_horizon = sum(1 for t in range(T) if start_m <= t < start_m + N)
+    remaining_principal = 0.0
+    if long_loan and principal > 0:
+        r = r_annual / 12.0
+        k = paid_in_horizon
+        remaining_principal = (
+            principal - monthly_emi * k if r == 0
+            else principal * (1 + r) ** k - monthly_emi * ((1 + r) ** k - 1) / r
+        )
+    metrics["monthly_emi"] = monthly_emi
+    metrics["emi_months"] = N
+    metrics["remaining_loan_principal"] = round(max(0.0, remaining_principal), 2)
 
     elapsed = time.perf_counter() - start_t
 
@@ -474,6 +491,8 @@ def solve_phased_branch(
     c2 = int(round(C * pct2))
 
     # Phase 2 timing variable: v[k] = 1 for month k in [1, 11]
+    # Phase 1 must leave at least one later month for phase 2
+    m1 = max(0, min(m1, T - 2))
     # Restrict k > m1
     valid_k = list(range(max(1, m1 + 1), T))
     v_vars = {k: model.NewBoolVar(f"phase2_m{k}") for k in valid_k}
@@ -863,17 +882,8 @@ def solve_all_financial_scenarios(
     all_branches = [res_baseline, res_upfront, res_emi, res_phased, res_trim]
 
     if run_monte_carlo:
-        from engine.simulator import run_financial_monte_carlo
         for r in all_branches:
-            sim = run_financial_monte_carlo(r, instance, n_runs=n_sims, seed=seed)
-            r.simulation_results = sim
-            r.metrics["cash_out_risk_pct"] = sim["cash_out_risk_pct"]
-            r.metrics["floor_breach_risk_pct"] = sim["floor_breach_risk_pct"]
-            r.metrics["p10_lowest_balance"] = sim["p10_lowest_balance"]
-            r.metrics["p50_lowest_balance"] = sim["p50_lowest_balance"]
-            r.metrics["p90_lowest_balance"] = sim["p90_lowest_balance"]
-            r.metrics["survival_score_pct"] = sim["survival_score_pct"]
-            r.metrics["simulation_runtime_ms"] = sim["runtime_ms"]
+            attach_simulation(r, instance, n_sims=n_sims, seed=seed)
 
     total_time = time.perf_counter() - start_all
     for r in all_branches:
@@ -888,258 +898,191 @@ def solve_all_financial_scenarios(
     }
 
 
-# ==============================================================================
-# TIMETABLE BACKWARD COMPATIBLE EVALUATORS
-# ==============================================================================
-
-def evaluate_baseline(
-    dataset: Any,
-    baseline_timetable: Optional[List[Dict[str, Any]]] = None,
+def attach_simulation(
+    result: ScenarioEvaluationResult,
+    instance: FinancialProblemInstance,
     n_sims: int = 300,
     seed: int = 42,
-) -> Any:
-    """
-    Evaluates baseline timetable directly without re-solving.
-    If financial instance passed, routes to evaluate_financial_baseline.
-    """
-    if isinstance(dataset, FinancialProblemInstance) or (
-        isinstance(dataset, dict) and "outflows" in dataset and "inflows" in dataset
+    stress: Optional[Dict[str, float]] = None,
+) -> ScenarioEvaluationResult:
+    """Runs the Monte Carlo simulator on a solved branch and merges its risk metrics in place."""
+    from engine.simulator import run_financial_monte_carlo
+
+    sim = run_financial_monte_carlo(result, instance, n_runs=n_sims, seed=seed, stress=stress)
+    result.simulation_results = sim
+    for key in (
+        "cash_out_risk_pct",
+        "floor_breach_risk_pct",
+        "p10_lowest_balance",
+        "p50_lowest_balance",
+        "p90_lowest_balance",
+        "survival_score_pct",
     ):
-        inst = (
-            dataset
-            if isinstance(dataset, FinancialProblemInstance)
-            else FinancialProblemInstance.from_dict(dataset)
-        )
-        return evaluate_financial_baseline(inst)
-
-    from engine.metrics import evaluate
-    from engine.simulator import run_simulation
-
-    tb = baseline_timetable or []
-    metrics = evaluate(tb, dataset)
-    sim = run_simulation(tb, dataset, n_runs=n_sims, seed=seed)
-
-    return {
-        "scenario_id": "baseline",
-        "solver": {
-            "status": "FEASIBLE",
-            "objective": 145.0,
-            "runtime_s": 0.05,
-        },
-        "metrics": metrics,
-        "simulation": sim,
-        "timetable": tb,
-        "explanation": "Baseline timetable reflects current operation with 8 student clashes and 3 faculty double-bookings.",
-    }
+        result.metrics[key] = sim[key]
+    result.metrics["worst_case_lowest_balance"] = sim["p10_lowest_balance"]
+    result.metrics["simulation_runtime_ms"] = sim["runtime_ms"]
+    return result
 
 
-def solve_scenario(
-    dataset: ProblemInstance,
-    change: Dict[str, Any],
-    time_limit_seconds: float = 8.0,
-    seed: int = 42,
-    num_workers: int = 4,
-) -> Dict[str, Any]:
-    """Applies change and runs OR-Tools CP-SAT to produce an optimized timetable."""
-    start_time = time.time()
+_FORK_LABELS = {
+    "absorb": ("Commit As Planned", "Take on the change from the planned month with no other adjustments."),
+    "delay": ("Delay the Start", "Start at the earliest month that keeps your balance above the emergency floor."),
+    "phase_in": ("Phase It In", "Start at 50% for the first 3 months, then the full amount."),
+    "trim": ("Trim to Fund It", "Cut flexible spending (up to the trim cap) to keep the balance above the floor."),
+}
 
-    mod = apply_change(dataset, change)
-    rooms = mod["rooms"]
-    faculty = mod["faculty"]
-    events = mod["events"]
-    allowed_slots_per_event = mod["allowed_slots_per_event"]
-    target_events = mod.get("target_events", set())
 
-    rooms_by_id = {r.room_id: r for r in rooms}
-    faculty_by_id = {f.faculty_id: f for f in faculty}
-    baseline_by_event = {a.event_id: a for a in dataset.baseline_assignments}
+def _evaluate_adjusted_fork(
+    instance: FinancialProblemInstance,
+    b_type: str,
+    goal: PurchaseGoal,
+):
+    """Evaluates a recurring-expense or income-change fork. Returns (result, adjusted_instance)."""
+    import copy as _copy
 
-    model = cp_model.CpModel()
-    x = {}
-    event_vars = {e.event_id: [] for e in events}
-    unplaced_vars = {}
+    from engine.changes import adjust_instance, recurring_schedule
 
-    days = list(range(5))
-    slots = list(range(8))
+    floor = goal.emergency_floor
+    kind = goal.decision_kind
+    chosen_start = goal.start_month
+    solver_name = "Deterministic-Audit"
 
-    for ev in events:
-        base = baseline_by_event.get(ev.event_id)
-        if target_events and ev.event_id not in target_events and base:
-            allowed_days = [base.day]
-            allowed_slots = [base.slot]
-        else:
-            allowed_days = days
-            allowed_slots = allowed_slots_per_event.get(ev.event_id, slots)
-
-        for d in allowed_days:
-            for s in allowed_slots:
-                for r in rooms:
-                    if ev.is_lab and not r.is_lab:
-                        continue
-                    if r.capacity < ev.expected_enrollment * 0.8:
-                        continue
-
-                    var_name = f"x_{ev.event_id}_d{d}_s{s}_{r.room_id}"
-                    v = model.NewBoolVar(var_name)
-                    x[(ev.event_id, d, s, r.room_id)] = v
-                    event_vars[ev.event_id].append(v)
-
-        unplaced_v = model.NewBoolVar(f"unplaced_{ev.event_id}")
-        unplaced_vars[ev.event_id] = unplaced_v
-        model.Add(sum(event_vars[ev.event_id]) + unplaced_v == 1)
-
-    # Room capacity constraints
-    for d in days:
-        for s in slots:
-            for r in rooms:
-                placed_in_room = [
-                    x[(ev.event_id, d, s, r.room_id)]
-                    for ev in events
-                    if (ev.event_id, d, s, r.room_id) in x
-                ]
-                if placed_in_room:
-                    model.Add(sum(placed_in_room) <= 1)
-
-    # Faculty conflicts
-    fac_clash_vars = []
-    for d in days:
-        for s in slots:
-            for f in faculty:
-                placed_for_fac = [
-                    x[(ev.event_id, d, s, r.room_id)]
-                    for ev in events
-                    if ev.faculty_id == f.faculty_id
-                    for r in rooms
-                    if (ev.event_id, d, s, r.room_id) in x
-                ]
-                if len(placed_for_fac) > 1:
-                    c_var = model.NewBoolVar(f"fac_clash_f{f.faculty_id}_d{d}_s{s}")
-                    fac_clash_vars.append(c_var)
-                    model.Add(sum(placed_for_fac) <= 1 + c_var * 4)
-
-    # Objective
-    penalties = []
-    for u in unplaced_vars.values():
-        penalties.append(u * 10000)
-    for c in fac_clash_vars:
-        penalties.append(c * 50)
-
-    model.Minimize(sum(penalties))
-
-    solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = time_limit_seconds
-    solver.parameters.num_search_workers = num_workers
-    solver_status_code = solver.Solve(model)
-
-    status_str = "OPTIMAL" if solver_status_code == cp_model.OPTIMAL else "FEASIBLE"
-    runtime = round(time.time() - start_time, 3)
-
-    solved_assignments: List[Assignment] = []
-    unplaced_count = 0
-    for ev in events:
-        placed = False
-        for (eid, d, s, rid), v in x.items():
-            if eid == ev.event_id and solver.Value(v) == 1:
-                r_obj = rooms_by_id[rid]
-                f_obj = faculty_by_id.get(ev.faculty_id)
-                solved_assignments.append(
-                    Assignment(
-                        event_id=ev.event_id,
-                        course=ev.course_name,
-                        faculty=f_obj.name if f_obj else ev.faculty_id,
-                        faculty_id=ev.faculty_id,
-                        group=ev.group_id,
-                        group_id=ev.group_id,
-                        room=r_obj.name,
-                        room_id=rid,
-                        day=d,
-                        slot=s,
-                        clash=False,
-                    )
-                )
-                placed = True
+    if kind == "recurring_expense" and b_type == "delay":
+        best = None
+        for start in range(max(0, goal.start_month), 12):
+            adj_s = adjust_instance(instance, goal, recurring_schedule(goal, start_month=start))
+            res_s = evaluate_financial_baseline(adj_s, floor)
+            key = (res_s.metrics["months_below_floor"], -res_s.metrics["lowest_balance"])
+            if best is None or key < best[0]:
+                best = (key, start, res_s, adj_s)
+            if res_s.metrics["months_below_floor"] == 0:
+                best = (key, start, res_s, adj_s)
                 break
-        if not placed:
-            unplaced_count += 1
-            solved_assignments.append(
-                Assignment(
-                    event_id=ev.event_id,
-                    course=ev.course_name,
-                    faculty=ev.faculty_id,
-                    faculty_id=ev.faculty_id,
-                    group=ev.group_id,
-                    group_id=ev.group_id,
-                    room="UNASSIGNED",
-                    room_id="NONE",
-                    day=0,
-                    slot=0,
-                    clash=True,
-                    clash_reasons=["Unplaced/overflow in solver"],
-                )
+        _, chosen_start, result, adj = best
+        solver_name = "Exhaustive-Search"
+        schedule = recurring_schedule(goal, start_month=chosen_start)
+    else:
+        if kind == "recurring_expense":
+            schedule = recurring_schedule(goal, phase_in=(b_type == "phase_in"))
+            adj = adjust_instance(instance, goal, schedule)
+        else:
+            schedule = [0.0] * 12
+            adj = adjust_instance(instance, goal)
+        if b_type == "trim":
+            trim_goal = _copy.deepcopy(goal)
+            trim_goal.total_cost = 0.0
+            trim_goal.target_month = goal.start_month
+            trim_goal.flexible_categories = [c for c, t in adj.category_types.items() if t == "flexible"]
+            result = solve_trim_branch(adj, trim_goal)
+        else:
+            result = evaluate_financial_baseline(adj, floor)
+
+    title, desc = _FORK_LABELS[b_type]
+    commitment = round(sum(schedule), 2)
+    result.scenario_id = f"branch_{b_type}"
+    result.scenario_name = title
+    result.description = desc
+    result.branch_type = b_type
+    result.purchase_month = chosen_start
+    result.total_purchase_cost = commitment
+    result.metrics["total_purchase_cost"] = commitment
+    result.metrics["income_change_total"] = round(sum(adj.inflows) - sum(instance.inflows), 2)
+    result.solver_metadata = {**result.solver_metadata, "solver": result.solver_metadata.get("solver", solver_name)}
+    if b_type == "delay":
+        result.solver_metadata["solver"] = solver_name
+        result.solver_metadata["chosen_start_month"] = chosen_start
+        month = instance.months[chosen_start] if chosen_start < len(instance.months) else f"month {chosen_start + 1}"
+        if result.metrics["months_below_floor"] == 0:
+            result.description = (
+                f"Earliest start that keeps you above the floor: month {chosen_start + 1} ({month}). "
+                f"Only {sum(1 for x in schedule if x)} month(s) of the cost fall inside this 12-month view."
             )
-
-    from engine.metrics import evaluate
-    metrics = evaluate(solved_assignments, dataset)
-    objective_val = (
-        round(solver.ObjectiveValue(), 1)
-        if solver_status_code in (cp_model.OPTIMAL, cp_model.FEASIBLE)
-        else 999.0
-    )
-
-    return {
-        "status": status_str,
-        "objective": objective_val,
-        "runtime_s": runtime,
-        "timetable": [a.to_dict() for a in solved_assignments],
-        "metrics": metrics,
-        "unplaced_count": unplaced_count,
-    }
+        else:
+            result.description = (
+                f"No start month keeps you above the floor; month {chosen_start + 1} ({month}) does least damage. "
+                "The cost continues after the 12 months shown."
+            )
+    result.is_feasible = result.metrics["months_below_floor"] == 0
+    return result, adj
 
 
-def evaluate_scenario(
-    dataset: Any,
-    baseline_timetable: Optional[List[Dict[str, Any]]] = None,
-    change: Optional[Dict[str, Any]] = None,
+def _earliest_safe_month(
+    instance: FinancialProblemInstance,
+    goal: PurchaseGoal,
+    b_type: str,
+) -> ScenarioEvaluationResult:
+    """
+    Trim and phased forks are solved for a fixed first-payment month. Like the upfront and EMI
+    solvers, pick the earliest month (from the target onwards) that keeps the balance above the
+    floor; if none does, the month with the fewest breached months and the highest low point.
+    """
+    import copy as _copy
+
+    last = 11 if b_type == "trim" else 10
+    best = None
+    for month in range(max(0, min(goal.target_month, last)), last + 1):
+        g = _copy.deepcopy(goal)
+        g.target_month = month
+        if b_type == "phased":
+            g.phased_splits = [{"month": month, "pct": 0.5}, {"month": min(11, month + 5), "pct": 0.5}]
+        res = solve_financial_scenario(instance, g, branch_type=b_type)
+        key = (res.metrics["months_below_floor"], -res.metrics["lowest_balance"], res.total_trims_saved)
+        if best is None or key < best[0]:
+            best = (key, res)
+        if res.metrics["months_below_floor"] == 0 and res.metrics["lowest_balance"] >= 0:
+            break
+    result = best[1]
+    result.solver_metadata["searched_from_month"] = goal.target_month
+    return result
+
+
+def evaluate_financial_branch(
+    instance: FinancialProblemInstance,
+    branch_type: str,
+    goal: Union[PurchaseGoal, Dict[str, Any]],
     n_sims: int = 300,
     seed: int = 42,
-) -> Dict[str, Any]:
+    stress: Optional[Dict[str, float]] = None,
+) -> ScenarioEvaluationResult:
     """
-    Public entry point for scenario evaluation.
-    Routes to financial solver if dataset is FinancialProblemInstance.
-    """
-    if isinstance(dataset, FinancialProblemInstance) or (
-        isinstance(dataset, dict) and "outflows" in dataset and "inflows" in dataset
-    ):
-        inst = (
-            dataset
-            if isinstance(dataset, FinancialProblemInstance)
-            else FinancialProblemInstance.from_dict(dataset)
-        )
-        ch = change or {}
-        goal = PurchaseGoal.from_dict(ch.get("params", ch))
-        res = solve_financial_scenario(inst, goal, branch_type=ch.get("type", "auto"))
-        return res.to_dict()
+    Single public entry point used by the backend: evaluates ONE branch end to end.
+    `stress` (optional) adds the Crisis Playground shocks to the Monte Carlo run only;
+    see engine.simulator.run_financial_monte_carlo.
 
-    from engine.simulator import run_simulation
-    if isinstance(dataset, dict):
-        instance = ProblemInstance.from_dict(dataset)
-    elif isinstance(dataset, ProblemInstance):
-        instance = dataset
+    - "baseline": the status quo (no decision applied) against the goal's emergency floor.
+    - one_time decisions: "upfront" | "emi" | "phased" | "trim" (fork transformer -> CP-SAT).
+    - recurring_expense decisions: "absorb" | "delay" | "phase_in" | "trim".
+    - income_change decisions: "absorb" | "trim".
+    Every branch is then stress-tested with the Monte Carlo simulator.
+    Raises on invalid input instead of returning placeholder numbers.
+    """
+    from engine.changes import FORKS_BY_KIND, apply_financial_change, normalize_branch_type
+
+    g = goal if isinstance(goal, PurchaseGoal) else PurchaseGoal.from_dict(goal)
+    kind = g.decision_kind if g.decision_kind in FORKS_BY_KIND else "one_time"
+    g.decision_kind = kind
+    b_type = (branch_type or "").lower()
+    if b_type != "baseline":
+        b_type = normalize_branch_type(b_type)
+        if b_type not in FORKS_BY_KIND[kind]:
+            raise ValueError(f"Fork '{b_type}' does not apply to a {kind.replace('_', ' ')} decision")
+
+    sim_instance = instance
+    if b_type == "baseline":
+        result = evaluate_financial_baseline(instance, g.emergency_floor)
+    elif kind == "one_time":
+        if g.total_cost <= 0:
+            raise ValueError("Purchase goal total_cost must be > 0 to evaluate a fork")
+        fork_goal = apply_financial_change(instance, {"type": b_type, "params": g.to_dict()}, g)
+        if b_type in ("trim", "phased"):
+            result = _earliest_safe_month(instance, fork_goal, b_type)
+        else:
+            result = solve_financial_scenario(instance, fork_goal, branch_type=b_type)
     else:
-        raise ValueError("Invalid dataset format passed to evaluate_scenario")
+        if kind == "recurring_expense" and g.monthly_amount <= 0:
+            raise ValueError("A recurring cost needs a monthly amount > 0")
+        if kind == "income_change" and not (g.income_change_pct or g.income_change_monthly):
+            raise ValueError("An income change needs a percentage or monthly amount")
+        result, sim_instance = _evaluate_adjusted_fork(instance, b_type, g)
 
-    solve_res = solve_scenario(instance, change or {}, time_limit_seconds=8.0, seed=seed)
-    sim_res = run_simulation(solve_res["timetable"], dataset, n_runs=n_sims, seed=seed)
-
-    return {
-        "scenario_id": (change or {}).get("id", "scenario"),
-        "solver": {
-            "status": solve_res["status"],
-            "objective": solve_res["objective"],
-            "runtime_s": solve_res["runtime_s"],
-        },
-        "metrics": solve_res["metrics"],
-        "simulation": sim_res,
-        "timetable": solve_res["timetable"],
-        "explanation": None,
-    }
+    return attach_simulation(result, sim_instance, n_sims=n_sims, seed=seed, stress=stress)

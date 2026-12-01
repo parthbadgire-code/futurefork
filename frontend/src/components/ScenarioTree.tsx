@@ -1,404 +1,209 @@
-import React, { useMemo, useCallback } from 'react';
-import ReactFlow, {
-  Node,
-  Edge,
-  Controls,
-  Background,
-  BackgroundVariant,
-  MiniMap,
-  useNodesState,
-  useEdgesState,
-  MarkerType,
-} from 'reactflow';
-import 'reactflow/dist/style.css';
-import dagre from 'dagre';
-import { CustomScenarioNode, CustomNodeData } from './CustomScenarioNode';
-import { Scenario, ScenarioResult, FinancialScenarioResult } from '../contracts/types';
-import { Button } from './ui/Button';
-import { GitBranch, BarChart3, Sparkles } from 'lucide-react';
-import { MOCK_FINANCIAL_SCENARIOS, MOCK_FINANCIAL_RESULTS } from '../mocks/fixtures';
+import React from 'react';
+import { AlertTriangle, Loader2 } from 'lucide-react';
+import { BranchType, FinancialScenarioResult, Scenario } from '../contracts/types';
+import { FORK_COLORS, FORK_SHORT, fmtRs, pickBestFork, riskStatus, safeYears } from '../theme/forks';
+import { Pills, deltasVsBaseline } from './compare/deltas';
+import { TiltCard } from './fx/TiltCard';
 
 interface ScenarioTreeProps {
   scenarios: Scenario[];
-  results: Record<string, ScenarioResult>;
-  selectedCompareIds: string[];
-  onToggleCompare: (id: string) => void;
-  onOpenDrawer: (scenario: Scenario) => void;
-  onNavigateToCompare: () => void;
-  // Financial mode props (optional)
-  financialMode?: boolean;
-  financialResults?: FinancialScenarioResult[];
-  selectedFinancialId?: string;
-  onSelectFinancial?: (id: string) => void;
+  results: Record<string, FinancialScenarioResult>;
+  selectedId: string | null;
+  onSelect: (scenarioId: string) => void;
+  /** Cross-highlight: hovering a fork spotlights it in the Compare charts. */
+  onHover?: (scenarioId: string | null) => void;
+  hoverId?: string | null;
 }
 
-const nodeTypes = {
-  scenarioNode: CustomScenarioNode,
+export const branchOf = (s: Scenario): BranchType =>
+  (s.change.type in FORK_COLORS ? s.change.type : 'baseline') as BranchType;
+
+const Metric: React.FC<{ label: string; value: string; color?: string }> = ({ label, value, color }) => (
+  <span className="block">
+    <span className="label text-[9.5px] block">{label}</span>
+    <span className="font-mono text-lg tabular-nums leading-tight" style={{ color }}>{value}</span>
+  </span>
+);
+
+const tone = (ok: boolean, warn: boolean) => (ok ? '#2f7d4f' : warn ? '#c76a12' : '#d6345f');
+
+/** The three numbers every card shows, in plain words (technical terms live in the glossary). */
+const PlainMetrics: React.FC<{ r: FinancialScenarioResult; className: string }> = ({ r, className }) => {
+  const { safe, of } = safeYears(r);
+  const m = r.metrics;
+  return (
+    <span className={className}>
+      <Metric label="Stays safe" value={`${Math.round((safe / of) * 100)}%`} color={tone(safe / of >= 0.9, safe / of >= 0.7)} />
+      <Metric label="Lowest balance" value={fmtRs(m.lowest_balance)} color={m.lowest_balance < m.emergency_floor ? '#c76a12' : undefined} />
+      <Metric label="Extra interest" value={m.total_financing_interest > 0 ? fmtRs(m.total_financing_interest) : '₹0'} />
+    </span>
+  );
 };
 
-const NODE_WIDTH = 300;
-const NODE_HEIGHT = 180;
-
-function getLayoutedElements(
-  scenarios: Scenario[],
-  results: Record<string, ScenarioResult>,
-  selectedCompareIds: string[],
-  onToggleCompare: (id: string) => void,
-  onOpenDrawer: (scenario: Scenario) => void
-) {
-  const dagreGraph = new dagre.graphlib.Graph();
-  dagreGraph.setDefaultEdgeLabel(() => ({}));
-  dagreGraph.setGraph({ rankdir: 'TB', nodesep: 80, ranksep: 100 });
-
-  const getAccentColor = (scenario: Scenario): CustomNodeData['accentColor'] => {
-    if (scenario.id === 'baseline' || scenario.parent_id === null) return 'baseline';
-    if (scenario.id === 'scenario_a' || scenario.name.includes('Scenario A')) return 'scenarioA';
-    if (scenario.id === 'scenario_b' || scenario.name.includes('Scenario B')) return 'scenarioB';
-    if (scenario.id === 'scenario_c' || scenario.name.includes('Scenario C')) return 'scenarioC';
-    return 'other';
-  };
-
-  const nodes: Node<CustomNodeData>[] = [];
-  const edges: Edge[] = [];
-
-  scenarios.forEach((scenario) => {
-    dagreGraph.setNode(scenario.id, { width: NODE_WIDTH, height: NODE_HEIGHT });
-
-    const accent = getAccentColor(scenario);
-    nodes.push({
-      id: scenario.id,
-      type: 'scenarioNode',
-      position: { x: 0, y: 0 },
-      data: {
-        scenario,
-        result: results[scenario.id],
-        isSelectedForCompare: selectedCompareIds.includes(scenario.id),
-        onToggleCompare,
-        onOpenDrawer,
-        accentColor: accent,
-      },
-    });
-  });
-
-  scenarios.forEach((scenario) => {
-    if (scenario.parent_id && dagreGraph.hasNode(scenario.parent_id)) {
-      dagreGraph.setEdge(scenario.parent_id, scenario.id);
-
-      const isRunning = scenario.status === 'running';
-      const edgeColor =
-        scenario.id === 'scenario_a'
-          ? '#EF4444'
-          : scenario.id === 'scenario_b'
-          ? '#8B5CF6'
-          : scenario.id === 'scenario_c'
-          ? '#F59E0B'
-          : '#94A3B8';
-
-      edges.push({
-        id: `e-${scenario.parent_id}-${scenario.id}`,
-        source: scenario.parent_id,
-        target: scenario.id,
-        animated: isRunning,
-        style: {
-          stroke: edgeColor,
-          strokeWidth: isRunning ? 3 : 2.5,
-          opacity: isRunning ? 0.9 : 0.7,
-        },
-        markerEnd: {
-          type: MarkerType.ArrowClosed,
-          color: edgeColor,
-          width: 18,
-          height: 18,
-        },
-      });
-    }
-  });
-
-  dagre.layout(dagreGraph);
-
-  nodes.forEach((node) => {
-    const nodeWithPosition = dagreGraph.node(node.id);
-    if (nodeWithPosition) {
-      node.position = {
-        x: nodeWithPosition.x - NODE_WIDTH / 2,
-        y: nodeWithPosition.y - NODE_HEIGHT / 2,
-      };
-    }
-  });
-
-  return { nodes, edges };
-}
-
-// Policy badge colors
-const POLICY_COLORS: Record<string, { border: string; bg: string; text: string; badge: string }> = {
-  Baseline: { border: '#10B981', bg: 'rgba(16,185,129,0.08)', text: '#10B981', badge: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' },
-  Upfront:  { border: '#06B6D4', bg: 'rgba(6,182,212,0.08)',  text: '#06B6D4', badge: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30' },
-  EMI:      { border: '#F59E0B', bg: 'rgba(245,158,11,0.08)', text: '#F59E0B', badge: 'bg-amber-500/20 text-amber-300 border-amber-500/30' },
-  Phased:   { border: '#8B5CF6', bg: 'rgba(139,92,246,0.08)', text: '#8B5CF6', badge: 'bg-purple-500/20 text-purple-300 border-purple-500/30' },
-  Trim:     { border: '#F43F5E', bg: 'rgba(244,63,94,0.08)',  text: '#F43F5E', badge: 'bg-rose-500/20 text-rose-300 border-rose-500/30' },
+/** Full-width reference strip for Node 0. */
+const BaselineStrip: React.FC<{ scenario: Scenario; result?: FinancialScenarioResult; selected: boolean; hovered: boolean; onSelect: () => void; onHover?: (on: boolean) => void }> = ({
+  scenario,
+  result,
+  selected,
+  hovered,
+  onSelect,
+  onHover,
+}) => {
+  const m = result?.metrics;
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      onMouseEnter={() => onHover?.(true)}
+      onMouseLeave={() => onHover?.(false)}
+      onFocus={() => onHover?.(true)}
+      onBlur={() => onHover?.(false)}
+      disabled={!result}
+      aria-pressed={selected}
+      className={`relative w-full text-left grid grid-cols-1 md:grid-cols-[minmax(180px,0.9fr)_auto_minmax(0,1.6fr)] items-center gap-x-8 gap-y-3 pl-5 pr-4 py-3.5 border transition-all duration-300
+                  ${selected ? 'border-ink bg-paper-2 shadow-paper' : hovered ? 'border-ink-faint bg-paper-2' : 'border-ink-line bg-paper-2/60'}`}
+      style={{ backgroundImage: 'repeating-linear-gradient(135deg, rgba(20,20,20,.025) 0 1px, transparent 1px 8px)' }}
+    >
+      <span className="absolute left-0 top-0 bottom-0 w-[3px]" style={{ background: FORK_COLORS.baseline }} />
+      <span className="min-w-0">
+        <span className="label flex items-center gap-2">
+          <span>00</span>
+          <span className="w-1.5 h-1.5 rounded-full" style={{ background: FORK_COLORS.baseline }} />
+          <span style={{ color: FORK_COLORS.baseline }}>Baseline anchor</span>
+        </span>
+        <span className="block text-base tracking-tight mt-1">{scenario.name}</span>
+      </span>
+      {m ? (
+        <PlainMetrics r={result!} className="flex gap-8" />
+      ) : (
+        <span className="label">Solving…</span>
+      )}
+      <span className="text-[12.5px] text-ink-dim leading-snug line-clamp-2">{scenario.description}</span>
+    </button>
+  );
 };
 
-function getSurvivalBorderClass(score: number): string {
-  if (score >= 90) return 'border-survival-high';
-  if (score >= 70) return 'border-survival-mid';
-  return 'border-survival-low';
-}
-
-interface FinancialNodeCardProps {
-  fin: typeof MOCK_FINANCIAL_SCENARIOS[0];
-  result: FinancialScenarioResult;
+interface ForkCardProps {
+  scenario: Scenario;
+  result?: FinancialScenarioResult;
+  baseline?: FinancialScenarioResult;
   selected: boolean;
+  dimmed: boolean;
   onSelect: () => void;
+  onHover?: (on: boolean) => void;
+  index: number;
+  recommended?: boolean;
 }
 
-const FinancialNodeCard: React.FC<FinancialNodeCardProps> = ({ fin, result, selected, onSelect }) => {
-  const colors = POLICY_COLORS[fin.policy] ?? POLICY_COLORS.Baseline;
-  const { metrics } = result;
-  const survivalClass = getSurvivalBorderClass(metrics.survival_score_pct);
+const ForkCard: React.FC<ForkCardProps> = ({ scenario, result, baseline, selected, dimmed, onSelect, onHover, index, recommended }) => {
+  const branch = branchOf(scenario);
+  const color = FORK_COLORS[branch];
+  const m = result?.metrics;
+  const pending = (scenario.status === 'running' || scenario.status === 'queued') && !result;
+  const st = m ? riskStatus(100 - m.floor_breach_risk_pct) : null;
 
   return (
-    <div
-      onClick={onSelect}
-      className={`glass-card p-4 cursor-pointer transition-all duration-200 border-2
-                  hover:scale-[1.02] hover:shadow-glass
-                  ${selected ? 'border-opacity-100 shadow-glass' : 'border-opacity-40'}
-                  ${survivalClass}`}
-      style={{ borderColor: selected ? colors.border : undefined, background: selected ? colors.bg : undefined }}
-    >
-      {/* Header */}
-      <div className="flex items-start justify-between mb-3">
-        <div>
-          <span className={`text-[10px] font-bold uppercase tracking-wider border rounded-md px-2 py-0.5 ${colors.badge}`}>
-            {fin.policy}
+    <TiltCard className="h-full" max={5} lift={selected ? 18 : 10}>
+      <button
+        type="button"
+        onClick={onSelect}
+        onMouseEnter={() => onHover?.(true)}
+        onMouseLeave={() => onHover?.(false)}
+        onFocus={() => onHover?.(true)}
+        onBlur={() => onHover?.(false)}
+        disabled={!result}
+        aria-pressed={selected}
+        className={`relative h-full w-full text-left p-4 preserve-3d flex flex-col transition-all duration-300
+                    ${selected ? 'bg-paper-2 shadow-lift' : 'bg-paper-2/70 hover:bg-paper-2 shadow-paper'}
+                    ${dimmed ? 'opacity-60' : ''} ${result ? 'cursor-pointer' : 'cursor-default'}`}
+        style={{ border: `1px solid ${selected || recommended ? '#141414' : 'rgba(20,20,20,.14)'}`, boxShadow: recommended ? `0 0 0 3px ${color}33` : undefined }}
+      >
+        {recommended && (
+          <span className="absolute -top-3 right-3 z-10 px-2 h-6 inline-flex items-center gap-1 font-mono text-[10px] uppercase tracking-[0.08em] text-paper" style={{ background: color, transform: 'translateZ(30px)' }}>
+            ★ Recommended
           </span>
-          <div className="text-xs font-semibold text-slate-200 mt-1.5 leading-snug">{fin.name}</div>
-        </div>
-        {selected && (
-          <div className="w-5 h-5 rounded-full bg-emerald-500 flex items-center justify-center shrink-0">
-            <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-              <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-            </svg>
-          </div>
         )}
-      </div>
+        <span className="absolute left-0 top-0 right-0 h-[3px]" style={{ background: color }} />
+        {selected && (
+          <>
+            <span className="absolute -top-[5px] -left-[5px] w-[7px] h-[7px] border-t border-l border-ink" />
+            <span className="absolute -bottom-[5px] -right-[5px] w-[7px] h-[7px] border-b border-r border-ink" />
+          </>
+        )}
 
-      {/* Key metrics */}
-      <div className="grid grid-cols-3 gap-2 mb-3">
-        <div className="space-y-0.5">
-          <div className="text-[9px] uppercase tracking-wider text-slate-500">Survival</div>
-          <div className={`text-sm font-black font-mono tabular-nums ${
-            metrics.survival_score_pct >= 90 ? 'text-emerald-400'
-            : metrics.survival_score_pct >= 70 ? 'text-amber-400'
-            : 'text-rose-400'
-          }`}>
-            {metrics.survival_score_pct}%
+        <div className="flex items-start justify-between gap-2" style={{ transform: 'translateZ(18px)' }}>
+          <div className="min-w-0">
+            <div className="label flex items-center gap-2">
+              <span>{String(index).padStart(2, '0')}</span>
+              <span style={{ color }}>{FORK_SHORT[branch]}</span>
+            </div>
+            <div className="text-[15px] tracking-tight mt-1 leading-snug">{scenario.name}</div>
           </div>
+          {pending && <Loader2 className="w-4 h-4 text-ink-dim animate-spin shrink-0" />}
+          {scenario.status === 'failed' && <AlertTriangle className="w-4 h-4 text-bad shrink-0" />}
+          {st && !recommended && (
+            <span className="shrink-0 font-mono text-[9.5px] uppercase tracking-[0.06em] px-1.5 h-5 inline-flex items-center text-paper" style={{ background: st.color }}>
+              {st.label}
+            </span>
+          )}
         </div>
-        <div className="space-y-0.5">
-          <div className="text-[9px] uppercase tracking-wider text-slate-500">Cash-Out Risk</div>
-          <div className={`text-sm font-black font-mono tabular-nums ${
-            metrics.cash_out_risk_pct <= 20 ? 'text-emerald-400'
-            : metrics.cash_out_risk_pct <= 50 ? 'text-amber-400'
-            : 'text-rose-400'
-          }`}>
-            {metrics.cash_out_risk_pct}%
-          </div>
-        </div>
-        <div className="space-y-0.5">
-          <div className="text-[9px] uppercase tracking-wider text-slate-500">Runway</div>
-          <div className="text-sm font-black font-mono tabular-nums text-cyan-400">
-            {metrics.runway_months}mo
-          </div>
-        </div>
-      </div>
 
-      {/* Survival bar */}
-      <div className="space-y-1">
-        <div className="text-[9px] text-slate-500">Survival Score</div>
-        <div className="w-full h-1.5 bg-white/8 rounded-full overflow-hidden">
-          <div
-            className="h-full rounded-full transition-all duration-500"
-            style={{
-              width: `${metrics.survival_score_pct}%`,
-              backgroundColor: metrics.survival_score_pct >= 90 ? '#10B981' : metrics.survival_score_pct >= 70 ? '#F59E0B' : '#F43F5E',
-            }}
-          />
-        </div>
-      </div>
+        {m ? (
+          <div className="mt-3 space-y-3" style={{ transform: 'translateZ(26px)' }}>
+            <PlainMetrics r={result!} className="grid grid-cols-3 gap-2 border-t border-ink-line pt-3" />
+            <Pills pills={deltasVsBaseline(result!, baseline ?? null, 2)} />
+          </div>
+        ) : (
+          <div className="label mt-4">{scenario.status === 'failed' ? 'Not evaluated' : 'Solving · CP-SAT + Monte Carlo…'}</div>
+        )}
 
-      {/* Description */}
-      <p className="text-[10px] text-slate-500 leading-snug mt-2.5 line-clamp-2">{fin.description}</p>
-    </div>
+        <p className="text-[12px] text-ink-dim leading-snug mt-3 line-clamp-2" title={result?.description ?? scenario.description}>
+          {result?.description && result.branch_type !== 'baseline' ? result.description : scenario.description}
+        </p>
+      </button>
+    </TiltCard>
   );
 };
 
-export const ScenarioTree: React.FC<ScenarioTreeProps> = ({
-  scenarios,
-  results,
-  selectedCompareIds,
-  onToggleCompare,
-  onOpenDrawer,
-  onNavigateToCompare,
-  financialMode = false,
-  financialResults = MOCK_FINANCIAL_RESULTS,
-  selectedFinancialId,
-  onSelectFinancial,
-}) => {
-  const { nodes: layoutedNodes, edges: layoutedEdges } = useMemo(
-    () =>
-      getLayoutedElements(
-        scenarios,
-        results,
-        selectedCompareIds,
-        onToggleCompare,
-        onOpenDrawer
-      ),
-    [scenarios, results, selectedCompareIds, onToggleCompare, onOpenDrawer]
-  );
+/** 02 The forks: a baseline anchor strip, then the competing forks as a selector grid. */
+export const ScenarioTree: React.FC<ScenarioTreeProps> = ({ scenarios, results, selectedId, onSelect, onHover, hoverId }) => {
+  const baseline = scenarios.find((s) => s.parent_id === null);
+  const forks = scenarios.filter((s) => s.parent_id !== null);
+  const baseResult = baseline ? results[baseline.id] : undefined;
+  const focusId = hoverId ?? null;
+  const bestId = pickBestFork(Object.values(results).filter((r) => scenarios.some((sc) => sc.id === r.scenario_id)))?.scenario_id;
 
-  const [nodes, setNodes, onNodesChange] = useNodesState(layoutedNodes);
-  const [edges, setEdges, onEdgesChange] = useEdgesState(layoutedEdges);
-
-  React.useEffect(() => {
-    setNodes(layoutedNodes);
-    setEdges(layoutedEdges);
-  }, [layoutedNodes, layoutedEdges, setNodes, setEdges]);
-
-  const canCompare = selectedCompareIds.length >= 2 && selectedCompareIds.length <= 4;
-
-  // Financial mode: show card-based tree
-  if (financialMode) {
-    const finResultsMap = Object.fromEntries(financialResults.map(r => [r.scenario_id, r]));
-    const baselineScenario = MOCK_FINANCIAL_SCENARIOS.find(s => s.parent_id === null);
-    const childScenarios = MOCK_FINANCIAL_SCENARIOS.filter(s => s.parent_id !== null);
-
-    return (
-      <div className="space-y-5">
-        {/* Baseline node */}
-        {baselineScenario && finResultsMap[baselineScenario.id] && (
-          <div className="max-w-sm">
-            <FinancialNodeCard
-              fin={baselineScenario}
-              result={finResultsMap[baselineScenario.id]}
-              selected={selectedFinancialId === baselineScenario.id}
-              onSelect={() => onSelectFinancial?.(baselineScenario.id)}
+  return (
+    <div className="space-y-4" data-tour="tree">
+      {baseline && (
+        <BaselineStrip
+          scenario={baseline}
+          result={baseResult}
+          selected={selectedId === baseline.id}
+          hovered={focusId === baseline.id}
+          onSelect={() => onSelect(baseline.id)}
+          onHover={(on) => onHover?.(on ? baseline.id : null)}
+        />
+      )}
+      <div
+        className={`grid grid-cols-1 sm:grid-cols-2 ${forks.length >= 4 ? 'xl:grid-cols-4' : forks.length === 3 ? 'xl:grid-cols-3' : ''} gap-4`}
+        style={{ perspective: '1400px' }}
+      >
+        {forks.map((s, i) => (
+          <div key={s.id} className="animate-slide-up" style={{ animationDelay: `${i * 70}ms` }}>
+            <ForkCard
+              scenario={s}
+              result={results[s.id]}
+              baseline={baseResult}
+              selected={selectedId === s.id}
+              dimmed={!!focusId && focusId !== s.id && selectedId !== s.id}
+              onSelect={() => onSelect(s.id)}
+              onHover={(on) => onHover?.(on ? s.id : null)}
+              index={i + 1}
+              recommended={!!results[s.id] && s.id === bestId}
             />
           </div>
-        )}
-
-        {/* Fork indicator */}
-        <div className="flex items-center gap-3">
-          <div className="w-px h-6 bg-white/10 ml-6" />
-          <div className="text-xs text-slate-500 flex items-center gap-1.5">
-            <GitBranch className="w-3.5 h-3.5 text-slate-600" />
-            4 competing forks generated
-          </div>
-        </div>
-
-        {/* Fork nodes */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-          {childScenarios.map((fin) => {
-            const r = finResultsMap[fin.id];
-            if (!r) return null;
-            return (
-              <FinancialNodeCard
-                key={fin.id}
-                fin={fin}
-                result={r}
-                selected={selectedFinancialId === fin.id}
-                onSelect={() => onSelectFinancial?.(fin.id)}
-              />
-            );
-          })}
-        </div>
-      </div>
-    );
-  }
-
-  // Timetable mode: existing ReactFlow tree
-  return (
-    <div className="relative w-full h-[620px] rounded-2xl border border-white/10 bg-[#090D16] overflow-hidden shadow-glass">
-      {/* Top Floating Control Bar */}
-      <div className="absolute top-4 left-4 right-4 z-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 bg-white/5 backdrop-blur-md p-3.5 rounded-xl border border-white/10 shadow-glass pointer-events-auto">
-        <div className="flex items-center gap-3">
-          <div className="flex items-center gap-2">
-            <span className="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" />
-            <span className="text-sm font-bold text-slate-200 flex items-center gap-1.5">
-              <GitBranch className="w-4 h-4 text-emerald-500" />
-              Branching Scenario Tree
-            </span>
-          </div>
-
-          <span className="text-xs text-slate-600 hidden md:inline">|</span>
-
-          <div className="hidden md:flex items-center gap-3 text-xs">
-            <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              <span className="text-slate-500">Baseline</span>
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-rose-500" />
-              <span className="text-slate-500">Scenario A</span>
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-purple-500" />
-              <span className="text-slate-500">Scenario B</span>
-            </span>
-            <span className="flex items-center gap-1.5">
-              <span className="w-2 h-2 rounded-full bg-amber-500" />
-              <span className="text-slate-500">Scenario C</span>
-            </span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2.5 w-full sm:w-auto justify-between sm:justify-end">
-          <div className="text-xs text-slate-500 font-medium">
-            <span className="font-bold text-emerald-400">{selectedCompareIds.length}</span> of 4 selected
-          </div>
-
-          <Button
-            size="sm"
-            variant="primary"
-            disabled={!canCompare}
-            onClick={onNavigateToCompare}
-            icon={<BarChart3 className="w-3.5 h-3.5" />}
-            className="text-xs shadow-sm"
-          >
-            Compare Selected ({selectedCompareIds.length})
-          </Button>
-        </div>
-      </div>
-
-      <ReactFlow
-        nodes={nodes}
-        edges={edges}
-        onNodesChange={onNodesChange}
-        onEdgesChange={onEdgesChange}
-        nodeTypes={nodeTypes}
-        fitView
-        fitViewOptions={{ padding: 0.35, maxZoom: 1.1 }}
-        minZoom={0.3}
-        maxZoom={1.5}
-        defaultEdgeOptions={{ type: 'smoothstep' }}
-      >
-        <Background color="rgba(255,255,255,0.04)" gap={28} size={1} variant={BackgroundVariant.Dots} />
-        <Controls className="!bg-white/5 !border-white/10 !shadow-glass !rounded-lg overflow-hidden" />
-        <MiniMap
-          nodeColor={(n) => {
-            if (n.data?.accentColor === 'baseline') return '#10B981';
-            if (n.data?.accentColor === 'scenarioA') return '#EF4444';
-            if (n.data?.accentColor === 'scenarioB') return '#8B5CF6';
-            if (n.data?.accentColor === 'scenarioC') return '#F59E0B';
-            return '#334155';
-          }}
-          className="!bottom-4 !right-4 !bg-[#090D16]/90 !border-white/10 !shadow-glass !rounded-lg"
-          maskColor="rgba(9,13,22,0.7)"
-        />
-      </ReactFlow>
-
-      <div className="absolute bottom-4 left-4 z-10 hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white/5 backdrop-blur-xs border border-white/10 text-[11px] text-slate-500 shadow-xs">
-        <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-        <span>Click node to open drawer • Check box to select for side-by-side comparison</span>
+        ))}
       </div>
     </div>
   );
